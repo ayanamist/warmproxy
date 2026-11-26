@@ -172,25 +172,40 @@ func (s *Server) modify(resp *http.Response) error {
 		return nil
 	}
 	reply := &tap{rc: resp.Body, stream: stream, path: t.path, sse: anthropic.NewSSEParser(t.path)}
-	reply.finish = func(res anthropic.Result, reason string) {
+	reply.finish = func(res anthropic.Result, reason string, readErr error) {
 		format := "json"
 		if stream {
 			format = "sse"
 		}
-		if reason != "" {
-			log.Info("not warming", "reason", reason, "format", format)
-			return
-		}
-		log = log.With("format", format, "cache_read", res.Usage.CacheRead, "cache_write", res.Usage.CacheWrite)
+		replyLog := log.With("format", format)
 		if stream {
-			log = log.With("saw_stop_marker", reply.sse.SawStop(), "saw_stop_reason", res.StopReason != "")
+			replyLog = replyLog.With("saw_stop_marker", reply.sse.SawStop(), "saw_stop_reason", res.StopReason != "",
+				"sse_complete", res.Complete, "cache_read", res.Usage.CacheRead, "cache_write", res.Usage.CacheWrite)
+		} else if reason == "" {
+			replyLog = replyLog.With("cache_read", res.Usage.CacheRead, "cache_write", res.Usage.CacheWrite)
+		}
+		if reason != "" {
+			ctxErr := resp.Request.Context().Err()
+			interruptionLog := replyLog.With("reason", reason, "request_context_done", ctxErr != nil)
+			if readErr != nil {
+				interruptionLog = interruptionLog.With("read_error", responseReadErrorKind(readErr))
+			}
+			// A Chat client can close the connection after consuming [DONE]
+			// while the proxy is still waiting for HTTP EOF.
+			if !stream || t.path != anthropic.ChatPath || !res.Complete ||
+				!errors.Is(ctxErr, context.Canceled) || (readErr != nil && !errors.Is(readErr, context.Canceled)) {
+				interruptionLog.Info("not warming")
+				return
+			}
+			interruptionLog.Info("checking warming after completed chat stream was canceled")
+			// Continue through the same eligibility checks used after EOF.
 		}
 		if !res.Complete {
-			log.Info("not warming", "reason", "reply did not complete normally")
+			replyLog.Info("not warming", "reason", "reply did not complete normally")
 			return
 		}
 		if t.unwarmed {
-			log.Info("not warming", "reason", "model did not match")
+			replyLog.Info("not warming", "reason", "model did not match")
 			s.mgr.Disarm(t.key)
 			return
 		}
@@ -213,13 +228,32 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"mode": s.cfg.Mode, "runs": s.mgr.Status()})
 }
 
+// Categorize body read errors without logging arbitrary error text.
+func responseReadErrorKind(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+		return "closed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "other"
+}
+
 // tap passes a reply body through unchanged while following its usage, and reports the
 // result once, including when the body is closed before EOF.
 type tap struct {
 	rc     io.ReadCloser
 	stream bool
 	path   string
-	finish func(anthropic.Result, string)
+	finish func(anthropic.Result, string, error)
 
 	sse  anthropic.SSEParser
 	json bytes.Buffer
@@ -246,29 +280,37 @@ func (t *tap) Read(p []byte) (int, error) {
 	case errors.Is(err, io.EOF):
 		t.once.Do(t.report)
 	case err != nil:
-		t.once.Do(func() { t.finish(anthropic.Result{}, "upstream response body read failed before EOF") })
+		t.once.Do(func() { t.reportInterrupted("upstream response body read failed before EOF", err) })
 	}
 	return n, err
 }
 
 func (t *tap) report() {
 	if t.stream {
-		t.finish(t.sse.Result(), "")
+		t.finish(t.sse.Result(), "", nil)
 		return
 	}
 	if t.over {
-		t.finish(anthropic.Result{}, "JSON response exceeded inspection limit")
+		t.finish(anthropic.Result{}, "JSON response exceeded inspection limit", nil)
 		return
 	}
 	res, ok := anthropic.ParseReply(t.path, t.json.Bytes())
 	if !ok {
-		t.finish(res, "JSON response could not be interpreted as a completion")
+		t.finish(res, "JSON response could not be interpreted as a completion", nil)
 		return
 	}
-	t.finish(res, "")
+	t.finish(res, "", nil)
+}
+
+func (t *tap) reportInterrupted(reason string, err error) {
+	var res anthropic.Result
+	if t.stream {
+		res = t.sse.Result()
+	}
+	t.finish(res, reason, err)
 }
 
 func (t *tap) Close() error {
-	t.once.Do(func() { t.finish(anthropic.Result{}, "response body closed before EOF") })
+	t.once.Do(func() { t.reportInterrupted("response body closed before EOF", nil) })
 	return t.rc.Close()
 }

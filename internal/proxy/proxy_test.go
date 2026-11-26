@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -119,7 +120,10 @@ func TestChatLogsWhySuccessfulUpstreamResponseDidNotArm(t *testing.T) {
 		{"missing SSE terminator", "text/event-stream", "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", "",
 			[]string{`reason="reply did not complete normally"`, "saw_stop_marker=false", "saw_stop_reason=true"}},
 		{"truncated body", "application/json", "{}", "100",
-			[]string{`reason="upstream response body read failed before EOF"`}},
+			[]string{`reason="upstream response body read failed before EOF"`, "read_error=unexpected_eof", "request_context_done=false"}},
+		{"upstream truncation after SSE terminator", "text/event-stream",
+			"data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\ndata: [DONE]\n\n", "1000",
+			[]string{"read_error=unexpected_eof", "request_context_done=false", "sse_complete=true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -142,6 +146,65 @@ func TestChatLogsWhySuccessfulUpstreamResponseDidNotArm(t *testing.T) {
 			}
 			if strings.Contains(output, "private=secret") || len(e.mgr.Status()) != 0 {
 				t.Fatalf("unexpected disclosure or warming run: %s", output)
+			}
+		})
+	}
+}
+
+func TestChatWarmingWhenClientCancelsBeforeEOF(t *testing.T) {
+	const body = `{"model":"claude-sonnet-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	const finish = "data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":100,\"cache_write_tokens\":10}}}\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, reply string
+		armed       bool
+		want        []string
+	}{
+		{"complete", finish + done, true, []string{
+			`msg="checking warming after completed chat stream was canceled" request_id=1`,
+			`msg="warming scheduled" request_id=1`, "saw_stop_marker=true", "sse_complete=true",
+		}},
+		{"incomplete", finish, false, []string{
+			`msg="not warming" request_id=1`, "saw_stop_marker=false", "sse_complete=false",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			e := setupWithLog(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, tc.reply)
+				w.(http.Flusher).Flush()
+				// Keep HTTP open so the client can cancel before EOF.
+				<-r.Context().Done()
+			}, &logs)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.proxy.URL+"/v1/chat/completions", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got := make([]byte, len(tc.reply))
+			if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != tc.reply {
+				t.Fatalf("read SSE reply: %v, body %q", err, got)
+			}
+			cancel()
+			e.proxy.Close()
+
+			output := logs.String()
+			for _, field := range append(tc.want, "read_error=context_canceled", "request_context_done=true",
+				"saw_stop_reason=true", "cache_read=100", "cache_write=10") {
+				if !strings.Contains(output, field) {
+					t.Errorf("missing %q in logs:\n%s", field, output)
+				}
+			}
+			if got := len(e.mgr.Status()) == 1; got != tc.armed {
+				t.Errorf("armed = %v, want %v", got, tc.armed)
 			}
 		})
 	}

@@ -28,12 +28,14 @@ journalctl --user -u warmproxy.service -f
 
 常规日志会记录预热排期和跳过原因。用 `request_id` 关联同一进程内的上游状态和排期结果，再用 `session` 关联后续刷新结果。日志不记录请求体、凭证或 URL 查询参数。
 
+如果响应体在 EOF 前中断，日志会给出请求上下文状态和读取错误分类。对 SSE 还会记录中断前解析到的结束标记、流是否已完整以及缓存读写 token 数。若出现 `checking warming after completed chat stream was canceled`，说明 Chat SSE 已完整结束，但请求在 HTTP EOF 前取消。用同一 `request_id` 查看接下来的排期或跳过原因。
+
 状态：`curl http://127.0.0.1:3426/_warm/status`（仅回环地址）。每次预热一行记录在 `<state_dir>/ledger.jsonl`，不含请求内容。
 
 ## 工作方式
 
 1. 检查 `POST /v1/messages` 和 `POST /v1/chat/completions` 请求体，按 `match` 筛选模型。Chat 请求体达到 `max_body_bytes` 检查上限时继续透传。
-2. 应答边转发边解析 `usage` 和结束原因。只有 HTTP 200 且正常结束的应答才可布防，Messages SSE 要收到 `message_stop`，Chat SSE 要收到 `finish_reason` 和 `[DONE]`。客户端中途断开不布防。
+2. 应答边转发边解析 `usage` 和结束原因。只有 HTTP 200 且完整结束的应答才可布防，Messages SSE 要收到 `message_stop`，Chat SSE 要收到 `finish_reason` 和 `[DONE]`。若请求在 Chat SSE 完整结束后、HTTP EOF 前取消，仍检查预热资格。流未完整结束时不布防。
 3. 布防：按会话保留一个 run，新请求覆盖旧 run。在 TTL 的 90%（至少留 10 秒余量）处重发。TTL 取请求里最短的 `cache_control`；应答的 `usage.cache_creation` 里只要有 `ephemeral_5m_input_tokens`，就说明上游只给了 5 分钟，TTL 以 5 分钟为准（请求要 1 小时也一样）。应答只读缓存、没有写入时看不出 TTL，等某次预热写入后再按它校正。TTL 从真实请求发出时算起（应答耗时也在内），预热从发出时重新计时；失败的预热不延长缓存，只在原条目剩余寿命内每 10 秒重试。客户端不跟随重定向。
 4. 每次刷新前检查：模式、迟到保护（错过安全窗口就不发）、最长时长（流式 1 小时、空闲 30 分钟，从真实请求算起，预热不延长）、经济性。
 5. 经济性公式与 pi 相同：`P(继续) × max(0, miss − hit) − warm ≥ min_savings_usd`。`miss` 用 cache write 价，`hit` 用 cache read 价，`warm` 是一次 cache read、一个输出 token，再加上最后一个缓存断点之后的未缓存后缀（`input_tokens`）每次按普通输入价重付的费用。没有价格的模型不预热。
