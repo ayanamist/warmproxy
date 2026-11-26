@@ -186,19 +186,17 @@ func (s *Server) modify(resp *http.Response) error {
 		}
 		if reason != "" {
 			ctxErr := resp.Request.Context().Err()
-			interruptionLog := replyLog.With("reason", reason, "request_context_done", ctxErr != nil)
-			if readErr != nil {
-				interruptionLog = interruptionLog.With("read_error", responseReadErrorKind(readErr))
-			}
 			// A Chat client can close the connection after consuming [DONE]
 			// while the proxy is still waiting for HTTP EOF.
 			if !stream || t.path != anthropic.ChatPath || !res.Complete ||
 				!errors.Is(ctxErr, context.Canceled) || (readErr != nil && !errors.Is(readErr, context.Canceled)) {
+				interruptionLog := replyLog.With("reason", reason, "request_context_done", ctxErr != nil)
+				if readErr != nil {
+					interruptionLog = interruptionLog.With("read_error", responseReadErrorKind(readErr))
+				}
 				interruptionLog.Info("not warming")
 				return
 			}
-			interruptionLog.Info("checking warming after completed chat stream was canceled")
-			// Continue through the same eligibility checks used after EOF.
 		}
 		if !res.Complete {
 			replyLog.Info("not warming", "reason", "reply did not complete normally")

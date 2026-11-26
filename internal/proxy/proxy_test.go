@@ -161,11 +161,12 @@ func TestChatWarmingWhenClientCancelsBeforeEOF(t *testing.T) {
 		want        []string
 	}{
 		{"complete", finish + done, true, []string{
-			`msg="checking warming after completed chat stream was canceled" request_id=1`,
-			`msg="warming scheduled" request_id=1`, "saw_stop_marker=true", "sse_complete=true",
+			`msg="warming scheduled" request_id=1`, "cache_read=100", "cache_write=10",
 		}},
 		{"incomplete", finish, false, []string{
-			`msg="not warming" request_id=1`, "saw_stop_marker=false", "sse_complete=false",
+			`msg="not warming" request_id=1`, "saw_stop_marker=false", "sse_complete=false", "saw_stop_reason=true",
+			`reason="upstream response body read failed before EOF"`, "read_error=context_canceled", "request_context_done=true",
+			"cache_read=100", "cache_write=10",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,11 +198,13 @@ func TestChatWarmingWhenClientCancelsBeforeEOF(t *testing.T) {
 			e.proxy.Close()
 
 			output := logs.String()
-			for _, field := range append(tc.want, "read_error=context_canceled", "request_context_done=true",
-				"saw_stop_reason=true", "cache_read=100", "cache_write=10") {
+			for _, field := range tc.want {
 				if !strings.Contains(output, field) {
 					t.Errorf("missing %q in logs:\n%s", field, output)
 				}
+			}
+			if tc.armed && strings.Count(output, "\n") != 2 {
+				t.Errorf("expected only upstream response and warming schedule logs:\n%s", output)
 			}
 			if got := len(e.mgr.Status()) == 1; got != tc.armed {
 				t.Errorf("armed = %v, want %v", got, tc.armed)

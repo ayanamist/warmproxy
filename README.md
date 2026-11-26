@@ -28,7 +28,7 @@ journalctl --user -u warmproxy.service -f
 
 常规日志会记录预热排期和跳过原因。用 `request_id` 关联同一进程内的上游状态和排期结果，再用 `session` 关联后续刷新结果。日志不记录请求体、凭证或 URL 查询参数。
 
-如果响应体在 EOF 前中断，日志会给出请求上下文状态和读取错误分类。对 SSE 还会记录中断前解析到的结束标记、流是否已完整以及缓存读写 token 数。若出现 `checking warming after completed chat stream was canceled`，说明 Chat SSE 已完整结束，但请求在 HTTP EOF 前取消。用同一 `request_id` 查看接下来的排期或跳过原因。
+如果响应体在 EOF 前中断并因此跳过预热，日志会给出请求上下文状态和读取错误分类。对 SSE 还会记录中断前解析到的结束标记、流是否已完整以及缓存读写 token 数。
 
 状态：`curl http://127.0.0.1:3426/_warm/status`（仅回环地址）。每次预热一行记录在 `<state_dir>/ledger.jsonl`，不含请求内容。
 
