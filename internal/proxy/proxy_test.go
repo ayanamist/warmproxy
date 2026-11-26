@@ -39,6 +39,11 @@ type seen struct {
 
 func setup(t *testing.T, reply http.HandlerFunc) *env {
 	t.Helper()
+	return setupWithLog(t, reply, io.Discard)
+}
+
+func setupWithLog(t *testing.T, reply http.HandlerFunc, output io.Writer) *env {
+	t.Helper()
 	e := &env{}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -58,7 +63,7 @@ func setup(t *testing.T, reply http.HandlerFunc) *env {
 	cfg.Upstream, _ = url.Parse(up.URL)
 	cfg.MaxBodyBytes = 1 << 20
 	st, _ := warmer.NewStore(t.TempDir())
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := slog.New(slog.NewTextHandler(output, nil))
 	e.mgr = warmer.New(warmer.Options{Config: cfg, Doer: http.DefaultClient, Store: st, Log: log})
 	t.Cleanup(e.mgr.Close)
 	e.proxy = httptest.NewServer(New(cfg, e.mgr, http.DefaultTransport, log))
@@ -100,6 +105,45 @@ func TestStreamIsForwardedAndArms(t *testing.T) {
 	st := e.mgr.Status()
 	if len(st) != 1 || st[0].Tokens != 100_000 || st[0].Phase != "streaming" {
 		t.Errorf("status %+v", st)
+	}
+}
+
+func TestChatLogsWhySuccessfulUpstreamResponseDidNotArm(t *testing.T) {
+	const body = `{"model":"claude-sonnet-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	for _, tc := range []struct {
+		name, contentType, reply, length string
+		want                             []string
+	}{
+		{"unsupported content type", "text/plain; private=secret", "hello", "",
+			[]string{`reason="response content type could not be inspected"`, "content_type=unsupported"}},
+		{"missing SSE terminator", "text/event-stream", "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", "",
+			[]string{`reason="reply did not complete normally"`, "saw_stop_marker=false", "saw_stop_reason=true"}},
+		{"truncated body", "application/json", "{}", "100",
+			[]string{`reason="upstream response body read failed before EOF"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			e := setupWithLog(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				io.WriteString(w, tc.reply)
+			}, &logs)
+			post(t, e, "/v1/chat/completions", body, nil)
+			e.proxy.Close()
+			output := logs.String()
+			for _, field := range append(tc.want, `msg="upstream response" request_id=1`, `msg="not warming" request_id=1`) {
+				if !strings.Contains(output, field) {
+					t.Errorf("missing %q in logs:\n%s", field, output)
+				}
+			}
+			if strings.Contains(output, "private=secret") || len(e.mgr.Status()) != 0 {
+				t.Fatalf("unexpected disclosure or warming run: %s", output)
+			}
+		})
 	}
 }
 

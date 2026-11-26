@@ -49,8 +49,9 @@ type Options struct {
 
 // ArmInput is a real request that completed, whose cache entry should be kept warm.
 type ArmInput struct {
-	Key  string
-	Info anthropic.Info
+	RequestID uint64
+	Key       string
+	Info      anthropic.Info
 	// Started is when the request was sent: the cache entry's life counts from it, not from the
 	// end of the reply. Zero means now.
 	Started time.Time
@@ -227,7 +228,8 @@ func (m *Manager) Arm(in ArmInput) {
 	}
 	if reason != "" {
 		m.store.Delete(in.Key)
-		m.log.Debug("not warming", "session", in.Key[:8], "path", in.Path, "model", in.Info.Model, "reason", reason)
+		m.log.Info("not warming", "request_id", in.RequestID, "session", in.Key[:8], "path", in.Path,
+			"model", in.Info.Model, "reason", reason, "cache_read", in.Result.Usage.CacheRead, "cache_write", in.Result.Usage.CacheWrite)
 		return
 	}
 
@@ -246,7 +248,9 @@ func (m *Manager) Arm(in ArmInput) {
 	}
 	m.runs[in.Key] = r
 	m.scheduleLocked(r, started.Add(delay), true)
-	m.log.Info("warming scheduled", "session", in.Key[:8], "path", in.Path, "model", r.m.Model, "phase", phase, "tokens", r.m.Tokens, "ttl", ttl, "next", started.Add(delay).Sub(now))
+	m.log.Info("warming scheduled", "request_id", in.RequestID, "session", in.Key[:8], "path", in.Path,
+		"model", r.m.Model, "phase", phase, "tokens", r.m.Tokens, "cache_read", in.Result.Usage.CacheRead,
+		"cache_write", in.Result.Usage.CacheWrite, "ttl", ttl, "next", started.Add(delay).Sub(now))
 }
 
 func (m *Manager) oldestLocked() string {

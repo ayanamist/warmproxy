@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ayanamist/warmproxy/internal/anthropic"
@@ -36,12 +37,14 @@ type tapCtx struct {
 }
 
 type ctxKey struct{}
+type requestIDKey struct{}
 
 type Server struct {
-	cfg *config.Config
-	mgr *warmer.Manager
-	rp  *httputil.ReverseProxy
-	log *slog.Logger
+	cfg       *config.Config
+	mgr       *warmer.Manager
+	rp        *httputil.ReverseProxy
+	log       *slog.Logger
+	requestID atomic.Uint64
 }
 
 // New builds the proxy; transport carries every request to the upstream.
@@ -81,14 +84,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/_warm/status":
 		s.status(w, r)
-	case isCompletion(r.Method, r.URL.Path) && s.cfg.Mode != "off":
-		s.messages(w, r)
+	case isCompletion(r.Method, r.URL.Path):
+		id := s.requestID.Add(1)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
+		if s.cfg.Mode == "off" {
+			s.rp.ServeHTTP(w, r)
+			return
+		}
+		s.messages(w, r, id)
 	default:
 		s.rp.ServeHTTP(w, r)
 	}
 }
 
-func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
+func (s *Server) messages(w http.ResponseWriter, r *http.Request, id uint64) {
 	started := time.Now()
 	var body []byte
 	var err error
@@ -103,7 +112,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 				io.Reader
 				io.Closer
 			}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-			s.log.Debug("chat request reached inspection limit", "path", anthropic.ChatPath)
+			s.log.Info("not warming", "request_id", id, "path", anthropic.ChatPath, "reason", "chat request reached inspection limit")
 			s.rp.ServeHTTP(w, r)
 			return
 		}
@@ -123,7 +132,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	r.ContentLength = int64(len(body))
 	info, err := inspect(body)
 	if err != nil {
-		s.log.Debug("request not inspected for warming", "path", r.URL.Path)
+		s.log.Info("not warming", "request_id", id, "path", r.URL.Path, "reason", "request could not be inspected")
 		s.rp.ServeHTTP(w, r)
 		return
 	}
@@ -139,33 +148,58 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) modify(resp *http.Response) error {
 	// SetURL may have added the configured upstream's base path.
 	path := strings.TrimPrefix(resp.Request.URL.Path, strings.TrimSuffix(s.cfg.Upstream.Path, "/"))
+	id, _ := resp.Request.Context().Value(requestIDKey{}).(uint64)
 	if isCompletion(resp.Request.Method, path) {
-		s.log.Info("upstream response", "path", path, "status", resp.StatusCode)
+		s.log.Info("upstream response", "request_id", id, "path", path, "status", resp.StatusCode)
 	}
 	t, ok := resp.Request.Context().Value(ctxKey{}).(*tapCtx)
-	if !ok || resp.StatusCode != http.StatusOK {
+	if !ok {
+		return nil
+	}
+	log := s.log.With("request_id", id, "path", t.path)
+	if resp.StatusCode != http.StatusOK {
+		log.Info("not warming", "reason", "upstream status was not 200", "status", resp.StatusCode)
 		return nil
 	}
 	ct := resp.Header.Get("Content-Type")
 	stream := strings.HasPrefix(ct, "text/event-stream")
 	if !stream && !strings.HasPrefix(ct, "application/json") {
+		contentType := "unsupported"
+		if ct == "" {
+			contentType = "missing"
+		}
+		log.Info("not warming", "reason", "response content type could not be inspected", "content_type", contentType)
 		return nil
 	}
-	resp.Body = &tap{rc: resp.Body, stream: stream, path: t.path, sse: anthropic.NewSSEParser(t.path), finish: func(res anthropic.Result) {
+	reply := &tap{rc: resp.Body, stream: stream, path: t.path, sse: anthropic.NewSSEParser(t.path)}
+	reply.finish = func(res anthropic.Result, reason string) {
+		format := "json"
+		if stream {
+			format = "sse"
+		}
+		if reason != "" {
+			log.Info("not warming", "reason", reason, "format", format)
+			return
+		}
+		log = log.With("format", format, "cache_read", res.Usage.CacheRead, "cache_write", res.Usage.CacheWrite)
+		if stream {
+			log = log.With("saw_stop_marker", reply.sse.SawStop(), "saw_stop_reason", res.StopReason != "")
+		}
 		if !res.Complete {
-			s.log.Debug("not warming", "path", t.path, "reason", "reply did not complete normally")
+			log.Info("not warming", "reason", "reply did not complete normally")
 			return
 		}
 		if t.unwarmed {
-			s.log.Debug("not warming", "path", t.path, "reason", "model did not match")
+			log.Info("not warming", "reason", "model did not match")
 			s.mgr.Disarm(t.key)
 			return
 		}
 		s.mgr.Arm(warmer.ArmInput{
-			Key: t.key, Info: t.info, Path: t.path, Query: t.query, Started: t.started,
+			RequestID: id, Key: t.key, Info: t.info, Path: t.path, Query: t.query, Started: t.started,
 			Header: t.header, Body: t.body, Result: res,
 		})
-	}}
+	}
+	resp.Body = reply
 	return nil
 }
 
@@ -180,12 +214,12 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 }
 
 // tap passes a reply body through unchanged while following its usage, and reports the
-// result once, when the body ends. A body the client abandons before its end reports nothing.
+// result once, including when the body is closed before EOF.
 type tap struct {
 	rc     io.ReadCloser
 	stream bool
 	path   string
-	finish func(anthropic.Result)
+	finish func(anthropic.Result, string)
 
 	sse  anthropic.SSEParser
 	json bytes.Buffer
@@ -208,23 +242,33 @@ func (t *tap) Read(p []byte) (int, error) {
 			}
 		}
 	}
-	if errors.Is(err, io.EOF) {
+	switch {
+	case errors.Is(err, io.EOF):
 		t.once.Do(t.report)
+	case err != nil:
+		t.once.Do(func() { t.finish(anthropic.Result{}, "upstream response body read failed before EOF") })
 	}
 	return n, err
 }
 
 func (t *tap) report() {
 	if t.stream {
-		t.finish(t.sse.Result())
+		t.finish(t.sse.Result(), "")
 		return
 	}
 	if t.over {
-		t.finish(anthropic.Result{})
+		t.finish(anthropic.Result{}, "JSON response exceeded inspection limit")
 		return
 	}
-	res, _ := anthropic.ParseReply(t.path, t.json.Bytes())
-	t.finish(res)
+	res, ok := anthropic.ParseReply(t.path, t.json.Bytes())
+	if !ok {
+		t.finish(res, "JSON response could not be interpreted as a completion")
+		return
+	}
+	t.finish(res, "")
 }
 
-func (t *tap) Close() error { return t.rc.Close() }
+func (t *tap) Close() error {
+	t.once.Do(func() { t.finish(anthropic.Result{}, "response body closed before EOF") })
+	return t.rc.Close()
+}

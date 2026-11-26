@@ -35,18 +35,13 @@ func defaultConfig() string {
 
 func run() error {
 	path := flag.String("config", defaultConfig(), "path of the TOML configuration")
-	debug := flag.Bool("debug", false, "log skipped warming decisions")
 	flag.Parse()
 
 	cfg, err := config.Load(*path)
 	if err != nil {
 		return err
 	}
-	level := slog.LevelInfo
-	if *debug {
-		level = slog.LevelDebug
-	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {

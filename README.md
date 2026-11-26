@@ -14,7 +14,7 @@
 ```bash
 go build -o ~/.local/bin/warmproxy ./cmd/warmproxy
 mkdir -p ~/.config/warmproxy && cp config.example.toml ~/.config/warmproxy/config.toml
-warmproxy            # 或 warmproxy -config <path> -debug
+warmproxy            # 或 warmproxy -config <path>
 ```
 
 Anthropic 客户端的 Base URL 用 `http://127.0.0.1:3426`，Chat Completions 客户端用 `http://127.0.0.1:3426/v1`。
@@ -26,7 +26,7 @@ journalctl --user -u warmproxy.service -n 50
 journalctl --user -u warmproxy.service -f
 ```
 
-想查看跳过预热的原因时，在服务的 `ExecStart` 后加 `-debug`。日志不记录请求体、凭证或 URL 查询参数。
+常规日志会记录预热排期和跳过原因。用 `request_id` 关联同一进程内的上游状态和排期结果，再用 `session` 关联后续刷新结果。日志不记录请求体、凭证或 URL 查询参数。
 
 状态：`curl http://127.0.0.1:3426/_warm/status`（仅回环地址）。每次预热一行记录在 `<state_dir>/ledger.jsonl`，不含请求内容。
 

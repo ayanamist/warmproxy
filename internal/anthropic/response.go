@@ -187,6 +187,9 @@ func (p *SSEParser) flush() {
 	}
 }
 
+// SawStop reports whether the stream contained its protocol's final marker.
+func (p *SSEParser) SawStop() bool { return p.stop }
+
 func (p *SSEParser) Result() Result {
 	r := p.res
 	r.Complete = p.stop && !p.bad && (!p.chat || r.StopReason != "" && len(bytes.TrimSpace(p.line)) == 0 && !p.over)
