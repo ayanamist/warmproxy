@@ -14,17 +14,13 @@ const ChatPath = "/v1/chat/completions"
 // The bridge can add Claude cache breakpoints, so the reply must confirm usage.
 func InspectChat(body []byte) (Info, error) {
 	var req struct {
-		Model           string            `json:"model"`
-		Tools           json.RawMessage   `json:"tools"`
-		Messages        []json.RawMessage `json:"messages"`
-		CacheKey        json.RawMessage   `json:"prompt_cache_key"`
-		ReasoningEffort string            `json:"reasoning_effort"`
-		Reasoning       json.RawMessage   `json:"reasoning"`
-		Thinking        json.RawMessage   `json:"thinking"`
-		OutputConfig    json.RawMessage   `json:"output_config"`
-		Thread          json.RawMessage   `json:"thread"`
-		WebSearch       json.RawMessage   `json:"web_search_options"`
-		N               int               `json:"n"`
+		Model     string            `json:"model"`
+		Tools     json.RawMessage   `json:"tools"`
+		Messages  []json.RawMessage `json:"messages"`
+		CacheKey  json.RawMessage   `json:"prompt_cache_key"`
+		Thread    json.RawMessage   `json:"thread"`
+		WebSearch json.RawMessage   `json:"web_search_options"`
+		N         int               `json:"n"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return Info{}, err
@@ -55,13 +51,8 @@ func InspectChat(body []byte) (Info, error) {
 	}
 	info.System, _ = json.Marshal(prefix)
 
-	switch {
-	case present(req.Thread), req.N > 1, serverTool:
+	if present(req.Thread) || req.N > 1 || serverTool {
 		info.Replayable, info.Reason = false, "chat request uses state, web search, or multiple choices"
-	case (req.ReasoningEffort != "" && !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none")),
-		present(req.Reasoning), present(req.Thinking), present(req.OutputConfig):
-		// Magpie can derive the Claude thinking budget from the output cap.
-		info.Replayable, info.Reason = false, "chat reasoning may depend on the output limit"
 	}
 	return info, nil
 }
@@ -83,7 +74,7 @@ func present(raw json.RawMessage) bool {
 	return len(raw) != 0 && !bytes.Equal(raw, []byte("null"))
 }
 
-// WarmRequest preserves the cache prefix and reduces the output to one token.
+// WarmRequest preserves the cache prefix and sets the requested output limit to one token.
 func WarmRequest(path string, body []byte) ([]byte, error) {
 	if path != ChatPath {
 		return WarmBody(body)

@@ -229,7 +229,7 @@ func TestChatCompletionsArmsOnlyWithCompleteCacheUsage(t *testing.T) {
 		{"no cache", body, finish + strings.Replace(metrics, "80000,\"cache_write_tokens\":19990", "0,\"cache_write_tokens\":0", 1) + done, "text/event-stream", false},
 		{"no usage", body, finish + done, "text/event-stream", false},
 		{"other model", strings.Replace(body, "claude-sonnet-5", "gpt-5", 1), finish + metrics + done, "text/event-stream", false},
-		{"reasoning", strings.Replace(body, "\"stream\":true", "\"stream\":true,\"reasoning_effort\":\"high\"", 1), finish + metrics + done, "text/event-stream", false},
+		{"reasoning", strings.Replace(body, "\"stream\":true", "\"stream\":true,\"reasoning_effort\":\"high\"", 1), finish + metrics + done, "text/event-stream", true},
 		{"oversized", body + strings.Repeat(" ", 1<<20), finish + metrics + done, "text/event-stream", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

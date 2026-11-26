@@ -597,7 +597,7 @@ func TestRestore(t *testing.T) {
 func TestChatRefreshAfterRestore(t *testing.T) {
 	dir := t.TempDir()
 	a := newFixture(t, "idle", dir)
-	body := []byte(`{"model":"cursor/claude-sonnet-5-5@1m","messages":[{"role":"user","content":"hello"}],"max_tokens":200,"max_completion_tokens":300,"stream":true,"stream_options":{"include_usage":true}}`)
+	body := []byte(`{"model":"cursor/claude-sonnet-5-5@1m","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high","max_tokens":200,"max_completion_tokens":300,"stream":true,"stream_options":{"include_usage":true}}`)
 	info, err := anthropic.InspectChat(body)
 	if err != nil {
 		t.Fatal(err)
@@ -621,6 +621,7 @@ func TestChatRefreshAfterRestore(t *testing.T) {
 	}
 	if string(got["max_completion_tokens"]) != "1" || string(got["stream"]) != "false" ||
 		got["max_tokens"] != nil || got["stream_options"] != nil ||
+		string(got["reasoning_effort"]) != `"high"` ||
 		string(got["model"]) != `"cursor/claude-sonnet-5-5@1m"` ||
 		string(got["messages"]) != `[{"role":"user","content":"hello"}]` {
 		t.Fatalf("unexpected refresh body %s", b.up.got[0])

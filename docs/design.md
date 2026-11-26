@@ -36,7 +36,9 @@
 
 2026-11-18 核对 magpie 的 [Chat 转译与回包](https://github.com/yetone/magpie/blob/e1c186cfee68e124a05defb621a4f435a457b1d7/internal/gateway/chat.go) 和 [Anthropic 请求构造](https://github.com/yetone/magpie/blob/e1c186cfee68e124a05defb621a4f435a457b1d7/internal/gateway/anthropic.go)。magpie 会为转译的 Chat 请求自动添加 Anthropic 缓存标记。它返回的 `prompt_tokens` 已包含缓存读写，减掉 `prompt_tokens_details.cached_tokens` 和 `cache_write_tokens` 才是未缓存后缀。该格式省略 TTL 拆分，warmproxy 按 5 分钟排期，未拆分的写入费用使用 5 分钟价估算。
 
-Chat 会话键带路径前缀，原 Messages 快照仍用原键。恢复时根据快照里的路径重建请求。由于 magpie 可能用输出上限派生 thinking 预算，带显式推理设置的 Chat 请求保守跳过。真实 magpie 实例的版本、路由及命中仍需验证。本地可用 `go test ./internal/proxy ./internal/warmer -run Chat -count=1` 验证 JSON、SSE、透传、重放与恢复。
+Chat 会话键带路径前缀，原 Messages 快照仍用原键。恢复时根据快照里的路径重建请求。本地可用 `go test ./internal/proxy ./internal/warmer -run Chat -count=1` 验证 JSON、SSE、透传、重放与恢复。
+
+2026-11-26 核对 devcloud 上的 Cursor 插件 0.2.49。其 Chat 请求构造使用 `reasoning_effort` 选择模型参数，未读取 `max_tokens` 或 `max_completion_tokens`。Chat 重放保留原推理参数，并按请求上限 1 token 估算输出成本。若上游忽略上限，预热成本可能被低估，实际输出费用按上游返回的用量计入 ledger。修改后的线上预热仍待验证。
 
 2026-11-18 在 devcloud 观察到客户端提交 `cursor/claude-sonnet-5-5@1m`。顶层筛选与价格规则统一匹配原始模型名，由示例配置的正则显式覆盖供应商前缀。转发、快照和重放保留模型名以及 `@1m` 后缀。可用 `go test ./internal/config ./internal/proxy ./internal/warmer -run 'Claude|Chat' -count=1` 验证示例配置及重放模型名。
 
